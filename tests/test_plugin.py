@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Regression tests for ivanilton.printers (Python backend + QML Model.js safety)."""
+"""Regression tests for omarchy-printers (Python backend + QML Model.js safety)."""
 
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -51,7 +52,7 @@ String.prototype.arg = function(val) {{
 
 class CupsCtlValidationTests(unittest.TestCase):
   def test_live_status_schema_and_bounds(self):
-    rc, data, _ = run_ctl("status", "--include-completed", "--max-history", "5")
+    rc, data, _ = run_ctl("status", "--max-history", "5")
     self.assertEqual(rc, 0)
     self.assertTrue(data["ok"])
     self.assertIn("cupsRunning", data)
@@ -204,7 +205,7 @@ class ModelMarkupAndSafetyTests(unittest.TestCase):
       });
 
       var parsed = parseStatus(rawStatus);
-      var tooltip = buildBarTooltip(true, parsed.printers, parsed.defaultPrinter, 1, t, tn, fmt);
+      var tooltip = buildBarTooltip(true, findPrimary(parsed.printers, parsed.defaultPrinter), 1, t, tn, fmt);
       var events = detectNotificationEvents(
         parsed.jobs,
         [],
@@ -267,34 +268,69 @@ class ModelMarkupAndSafetyTests(unittest.TestCase):
 
   def test_i18n_catalogs_are_valid_and_complete(self):
     en = json.loads((PLUGIN_DIR / "i18n" / "en.json").read_text(encoding="utf-8"))
-    pt_br = json.loads((PLUGIN_DIR / "i18n" / "pt-BR.json").read_text(encoding="utf-8"))
     pt = json.loads((PLUGIN_DIR / "i18n" / "pt.json").read_text(encoding="utf-8"))
-    self.assertEqual(set(en.keys()), set(pt_br.keys()))
-    self.assertEqual(set(en.keys()), set(pt.keys()))
-    all_src = (
-      (PLUGIN_DIR / "Panel.qml").read_text(encoding="utf-8")
-      + (PLUGIN_DIR / "Service.qml").read_text(encoding="utf-8")
-      + (PLUGIN_DIR / "Model.js").read_text(encoding="utf-8")
-    )
-    unused = [
-      k for k in sorted(en.keys())
-      if not k.startswith("job.state.") and f'"{k}"' not in all_src and f"'{k}'" not in all_src
-    ]
-    self.assertEqual(unused, [], f"Unused i18n keys found: {unused}")
+    self.assertEqual(set(en), set(pt))
+    sources = "".join(f.read_text(encoding="utf-8") for f in [*PLUGIN_DIR.glob("*.qml"), MODEL_JS])
+    dynamic = ("job.state.", "tabs.", "printers.state.")
+    unused = [k for k in sorted(en) if not k.startswith(dynamic) and f'"{k}"' not in sources]
+    self.assertEqual(unused, [], f"Unused i18n keys: {unused}")
+    model = MODEL_JS.read_text(encoding="utf-8")
+    block = model[model.index("var ACTION_MESSAGES"):model.index("var BACKEND_LABELS")]
+    for key in re.findall(r'"(status\.[A-Za-z]+)"', block):
+      self.assertIn(key, en)
 
   def test_qml_has_no_unprotected_text_elements(self):
-    # Every Text element in Panel.qml must either be PlainText or explicitly set textFormat: Text.PlainText.
-    qml_text = (PLUGIN_DIR / "Panel.qml").read_text(encoding="utf-8")
-    lines = qml_text.splitlines()
-    for idx, line in enumerate(lines, start=1):
-      stripped = line.strip()
-      if stripped == "Text {" or stripped.startswith("Text { "):
-        block = "\n".join(lines[idx - 1 : idx + 6])
-        self.assertIn(
-          "textFormat: Text.PlainText",
-          block,
-          f"Bare Text element without textFormat: Text.PlainText at Panel.qml:{idx}",
-        )
+    # Only PlainText.qml may declare a Text, and it must pin Text.PlainText.
+    for qml in PLUGIN_DIR.glob("*.qml"):
+      lines = qml.read_text(encoding="utf-8").splitlines()
+      for idx, line in enumerate(lines, start=1):
+        if re.match(r"^\s*Text\s*\{", line):
+          self.assertEqual(qml.name, "PlainText.qml", f"Bare Text element at {qml.name}:{idx}; use PlainText")
+          self.assertIn("textFormat: Text.PlainText", "\n".join(lines[idx - 1 : idx + 6]))
+
+  def test_notifications_skip_canceled_and_unknown_jobs(self):
+    result = run_node_js("""
+      var t = function(k) { return k; };
+      var prev = [{ id: 1, title: 'a', printer: 'P' }, { id: 2, title: 'b', printer: 'P' },
+                  { id: 3, title: 'c', printer: 'P' }, { id: 4, title: 'd', printer: 'P' }];
+      var completed = [{ id: 1, stateKey: 'canceled' }, { id: 2, stateKey: 'aborted' }, { id: 3, stateKey: 'completed' }];
+      var events = detectNotificationEvents(prev, [], completed, [], [], t);
+      console.log(JSON.stringify(events.map(function(e) { return e.headline; })));
+    """)
+    self.assertEqual(result, ["notify.jobFailedTitle", "notify.jobCompletedTitle"])
+
+  def test_status_only_refresh_keeps_printer_options(self):
+    result = run_node_js("""
+      var prev = [{ name: 'P', options: { paperSize: { key: 'PageSize', current: 'A4', choices: ['A4'] } } }];
+      var next = [{ name: 'P', options: {} }, { name: 'Q', options: {} }];
+      var merged = carryOptions(prev, next);
+      console.log(JSON.stringify({ p: merged[0].options.paperSize.current, q: Object.keys(merged[1].options).length,
+                                   untouched: Object.keys(next[0].options).length }));
+    """)
+    self.assertEqual(result, {"p": "A4", "q": 0, "untouched": 0})
+
+  def test_fill_does_not_resubstitute_values(self):
+    result = run_node_js("""
+      var t = function(k) { return 'Sent "%1" to %2.'; };
+      console.log(JSON.stringify(actionMessage('print-file', '100%2.pdf', 'Office', t)));
+    """)
+    self.assertEqual(result, 'Sent "100%2.pdf" to Office.')
+
+  def test_maintenance_backend_detection(self):
+    sys.path.insert(0, str(PLUGIN_DIR))
+    try:
+      import cups_ctl
+    finally:
+      sys.path.pop(0)
+    epson_ppd_model = {"printer-make-and-model": "EPSON L375 Series , Epson Inkjet Printer Driver (ESC/P-R)",
+                       "document-format-supported": ["application/pdf"]}
+    self.assertEqual(cups_ctl.maintenance_caps(epson_ppd_model, {})["backend"], "none")
+    commands = {"document-format-supported": ["application/vnd.cups-command"],
+                "printer-commands": ["Clean", "PrintSelfTestPage", "PrintAlignmentPage"]}
+    caps = cups_ctl.maintenance_caps(commands, {})
+    self.assertEqual(caps["backend"], "cups-command")
+    self.assertTrue(caps["cleanHeads"] and caps["nozzleCheck"] and caps["printAlignment"])
+    self.assertFalse(caps["setAlignment"] or caps["reportLevels"])
 
 
 if __name__ == "__main__":

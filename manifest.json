@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "id": "ivanilton.printers",
+  "id": "omarchy-printers",
   "name": "Printers",
-  "version": "1.0.0",
-  "author": "ivanilton",
+  "version": "2.0.0",
+  "author": "Omarchy Printers contributors",
   "license": "MIT",
   "description": "Manage CUPS printers, automate system-config-printer tasks, and monitor the print queue.",
   "kinds": [
